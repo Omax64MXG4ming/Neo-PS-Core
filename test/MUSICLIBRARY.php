@@ -1,8 +1,188 @@
+	/**
+ * Resuelve una canción siguiendo este orden:
+ *
+ * 1. Newgrounds
+ * 2. Neo PS / DB
+ * 3. Custom Music Libraries mediante ids.json
+ *
+ * Newgrounds solamente permite continuar si responde
+ * HTTP 403 o 404.
+ */
+public function resolveMusicURL($musicID) {
+
+    $musicID = trim((string)$musicID);
+
+    if($musicID === '') {
+        return false;
+    }
+
+
+    /*
+     * ============================================================
+     * 1. NEWGROUNDS
+     * ============================================================
+     *
+     * Comprobamos primero la página de audio.
+     *
+     * Si responde 2xx -> usamos Newgrounds.
+     * Si responde 403/404 -> continuamos.
+     * Si responde otro error -> no asumimos que la canción
+     * no existe.
+     */
+
+    $newgroundsURL =
+        'https://www.newgrounds.com/audio/listen/' .
+        rawurlencode($musicID);
+
+    $ch = curl_init($newgroundsURL);
+
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 5,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 10,
+        CURLOPT_USERAGENT =>
+            'Mozilla/5.0 (Neo PS Music Resolver)',
+        CURLOPT_HTTPHEADER => [
+            'Accept: text/html,application/xhtml+xml'
+        ]
+    ]);
+
+    curl_exec($ch);
+
+    $newgroundsHTTP =
+        (int)curl_getinfo(
+            $ch,
+            CURLINFO_HTTP_CODE
+        );
+
+    curl_close($ch);
+
+
+    /*
+     * Newgrounds existe.
+     *
+     * Aceptamos cualquier respuesta 2xx.
+     */
+    if(
+        $newgroundsHTTP >= 200 &&
+        $newgroundsHTTP < 300
+    ) {
+        return $newgroundsURL;
+    }
+
+
+    /*
+     * Solamente 403 y 404 permiten continuar.
+     */
+    if(
+        $newgroundsHTTP !== 403 &&
+        $newgroundsHTTP !== 404
+    ) {
+        return false;
+    }
+
+
+    /*
+     * ============================================================
+     * 2. NEO PS / BASE DE DATOS
+     * ============================================================
+     */
+
+    $dbURL = '';
+
+    try {
+
+        $dbURL = $this->getSongInfo(
+            $musicID,
+            'download'
+        );
+
+        if(is_string($dbURL)) {
+            $dbURL = trim(urldecode($dbURL));
+        } else {
+            $dbURL = '';
+        }
+
+    } catch(Exception $e) {
+
+        $dbURL = '';
+    }
+
+
+    if($dbURL !== '') {
+        return $dbURL;
+    }
+
+
+    /*
+     * ============================================================
+     * 3. CUSTOM MUSIC LIBRARIES
+     * ============================================================
+     *
+     * Aquí NO ponemos URLs de Geometry Dash, Song File Hub,
+     * etc.
+     *
+     * getLibrarySongInfo() consulta:
+     *
+     * ids.json
+     *      ↓
+     * server
+     *      ↓
+     * $customLibrary
+     *      ↓
+     * servidor correspondiente
+     */
+
+    $song = $this->getLibrarySongInfo(
+        $musicID,
+        'music'
+    );
+
+
+    if(
+        is_array($song) &&
+        isset($song['download'])
+    ) {
+
+        $libraryURL =
+            trim(
+                urldecode(
+                    (string)$song['download']
+                )
+            );
+
+        if($libraryURL !== '') {
+            return $libraryURL;
+        }
+    }
+
+
+    /*
+     * No se encontró en ningún origen.
+     */
+    return false;
+}
+
+public function getTotalAudioFilesize($songIDs, $sfxIDs) {
+		require __DIR__ . "/connection.php";
+		
+		$query = $db->prepare("SELECT
+			(SELECT COALESCE(SUM(size), 0) FROM songs WHERE ID IN (" . implode(",", array_fill(0, count($songIDs), "?")) . ")) AS songs,
+			(SELECT COALESCE(SUM(size), 0) FROM sfxs WHERE ID IN (" . implode(",", array_fill(0, count($sfxIDs), "?")) . ")) AS sfxs
+		");
+		$query->execute(array_merge($songIDs, $sfxIDs));
+		$sizes = $query->fetch(PDO::FETCH_ASSOC);
+		
+		return (int)($sizes["songs"] * 1_048_576) + $sizes["sfxs"];
+	}
+
 public function updateLibraries($token, $expires, $mainServerTime, $type = 0) {
 	require __DIR__ . "/../../config/dashboard.php";
 
 $servers = [];
-
+$types = ['sfx', 'music'];
 foreach($customLibrary AS $library) {
 
     if(
@@ -13,83 +193,64 @@ foreach($customLibrary AS $library) {
     }
 
     if($library[2] !== null) {
-        $servers['s'.$library[0]] = [
-            'url' => rtrim($library[2], '/'),
-            'mode' => $library[4] ?? 'standard'
-        ];
+$servers['s'.$library[0]] = [
+    'url' => rtrim($library[2], '/'),
+    'mode' => $library[4] ?? 'standard'
+];
     }
 }
 
 	$updatedLib = false;
 
 	foreach($servers AS $key => &$server) {
+$serverURL = $server['url'];
+$serverMode = $server['mode'];
 
-		/*
-		 * Geometry Dash Music Library
-		 *
-		 * Se conservan los nombres originales:
-		 *
-		 * musiclibrary_02.dat
-		 * musiclibrary_version_02.txt
-		 */
-		if($types[$type] == 'music') {
+if($serverMode === 'handler' && $type == 1) {
 
-			$versionUrl =
-				$server .
-				'/' .
-				$types[$type] .
-				'/' .
-				$types[$type] .
-				'library_version_02.txt';
+    $handlerURL = $serverURL . '/music/handler.php';
 
-			$dataUrl =
-				$server .
-				'/' .
-				$types[$type] .
-				'/' .
-				$types[$type] .
-				'library_02.dat';
+    $versionUrl = $handlerURL . '?' . http_build_query([
+        'request' => 'gdps.txt',
+        'token' => $token,
+        'expires' => $expires
+    ]);
 
-		} else {
+    $dataUrl = $handlerURL . '?' . http_build_query([
+        'request' => 'gdps.dat',
+        'token' => $token,
+        'expires' => $expires
+    ]);
 
-			$versionUrl =
-				$server .
-				'/' .
-				$types[$type] .
-				'/' .
-				$types[$type] .
-				'library_version.txt';
+} else {
 
-			$dataUrl =
-				$server .
-				'/' .
-				$types[$type] .
-				'/' .
-				$types[$type] .
-				'library.dat';
-		}
+    if($type == 1) {
 
-		/*
-		 * Nombre local del archivo de origen.
-		 *
-		 * Música oficial:
-		 * musiclibrary_version_02.txt
-		 * musiclibrary_02.dat
-		 *
-		 * Todo lo demás:
-		 * sX.txt
-		 * sX.dat
-		 */
-		if($type == 1 && $key == 's1') {
+        $versionUrl = $serverURL .
+            '/music/musiclibrary_version_02.txt';
 
-			$versionFile = 'musiclibrary_version_02.txt';
-			$dataFile = 'musiclibrary_02.dat';
+        $dataUrl = $serverURL .
+            '/music/musiclibrary_02.dat';
 
-		} else {
+    } else {
 
-			$versionFile = $key.'.txt';
-			$dataFile = $key.'.dat';
-		}
+        $versionUrl = $serverURL .
+            '/sfx/sfxlibrary_version.txt';
+
+        $dataUrl = $serverURL .
+            '/sfx/sfxlibrary.dat';
+    }
+
+    $versionUrl .= '?' . http_build_query([
+        'token' => $token,
+        'expires' => $expires
+    ]);
+
+    $dataUrl .= '?' . http_build_query([
+        'token' => $token,
+        'expires' => $expires
+    ]);
+}
 
 		/*
 		 * Leer versión anterior.
@@ -274,6 +435,9 @@ foreach($customLibrary AS $library) {
 		);
 	}
 }
+	
+	
+
 
 
 public function generateDATFile($mainServerTime, $type = 0) {
@@ -1848,6 +2012,9 @@ public function getLibrarySongInfo($id, $type = 'music', $extraLibrary = false) 
 			isset($customLib[3])
 			? (int)$customLib[3]
 			: 2;
+			
+		$serverModes[$libraryID] =
+         $customLib[4] ?? 'standard';	
 	}
 
 
@@ -2217,23 +2384,36 @@ public function getLibrarySongInfo($id, $type = 'music', $extraLibrary = false) 
 				 * el sistema estándar de GDPS.
 				 */
 
-				$serverURL =
-					rtrim(
-						$servers[$server],
-						'/'
-					);
-				$token =
-					$this->randomString(11);
-				$expires =
-					time() + 3600;
-				$link =
-					$serverURL .
-					'/music/' .
-					rawurlencode($originalID) .
-					'.ogg?token=' .
-					rawurlencode($token) .
-					'&expires=' .
-					rawurlencode($expires);
+			$serverURL = rtrim(
+    $servers[$server],
+    '/'
+);
+
+$token = $this->randomString(11);
+$expires = time() + 3600;
+
+if(
+    ($serverModes[$server] ?? 'standard') === 'handler'
+) {
+
+    $link = $serverURL .
+        '/music/handler.php?' .
+        http_build_query([
+            'request' => $originalID . '.ogg',
+            'token' => $token,
+            'expires' => $expires
+        ]);
+
+} else {
+
+    $link = $serverURL .
+        '/music/' .
+        rawurlencode($originalID) .
+        '.ogg?token=' .
+        rawurlencode($token) .
+        '&expires=' .
+        rawurlencode($expires);
+}
 			}
 		}
 
